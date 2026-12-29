@@ -1,4 +1,4 @@
-// DellWake 1.0  |  Windows 11 x64, .NET Framework 4.8
+// DellWake 1.1  |  Windows 11 x64, .NET Framework 4.8
 // Only watches the local built-in panel + a single Dell S2725QS over HDMI.
 using System;
 using System.IO;
@@ -13,7 +13,7 @@ using System.Reflection;
 using System.Globalization;
 [assembly: AssemblyTitle("DellWake")]
 [assembly: AssemblyDescription("S2725QS 外屏自动恢复")]
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
 
 internal sealed class Layout {
     public int Internal, Dell, Other, Active, Error;
@@ -25,6 +25,7 @@ internal sealed class Layout {
     public bool Normal { get { return Pair && Active==2 && Dell==1; } }
     public bool Lost { get { return Pair && Active==1 && Dell==0; } }
     public bool Extended { get {return Normal && PanelSource!=DellSource;} }
+    public bool Mirror { get { return Normal && PanelSource!=null && PanelSource==DellSource; } }
     public bool High { get {return Extended && Hz>=100; } }
     public static bool Match(Layout live, Layout saved) {
         return live.Lost && saved.High && saved.Topology==4;
@@ -33,6 +34,71 @@ internal sealed class Layout {
         if(Error!=0) return "查询错误 "+Error;
         return string.Format(CultureInfo.InvariantCulture,"内屏 {0}   戴尔 {1}   其他 {2}",Internal==1?"启用":"未启用",
             Dell==1?Hz.ToString("0.##",CultureInfo.InvariantCulture)+" Hz":Available?"可用但未启用":"未检测到", Other);
+    }
+}
+
+// Wake timing policy. Testable without changing display topology.
+internal sealed class Adaptive {
+    public enum Step { Wait, Extend, Done, RecoverSlow, Stop, Internal }
+    internal int Rounds, Extends, HoldMs;
+    long started, stable, seen, lastSample, failSince, okSince;
+    string key;
+    int count, bad, good;
+    internal static int FirstCheckDelay(long sinceWake) {
+        // Do not charge the time spent at the lock screen a second time.
+        return (int)Math.Max(0,1050-Math.Max(0,sinceWake));
+    }
+    internal void Begin(bool conservative) {
+        Rounds=Extends=0; HoldMs=conservative?3650:1000;
+    }
+    internal void Cloning(long now) {
+        ++Rounds; Extends=0; started=now; key=null; count=0; stable=-1; seen=-1; lastSample=-1;
+        if(Rounds>1) HoldMs=3650;
+    }
+    internal Step Clone(long now,Layout active,Layout db) {
+        if(active.Error==0 && active.Other!=0) return Step.Stop;
+        if(active.Extended && db.Topology==4 && db.Error==0) return Step.Done;
+        bool sameImage=active.Mirror && db.Error==0 && db.Topology==2 && active.Hz>0 && active.Hz<100;
+        if(!sameImage) { key=null; count=0; }
+        else {
+            string current=active.DellSource+"|"+active.Hz.ToString("F2",CultureInfo.InvariantCulture);
+            if(current!=key || now-lastSample>600) { key=current; stable=now; count=0; }
+            if(seen<0) seen=now;
+            ++count; lastSample=now;
+            if(count>=3 && now-stable>=700 && now-started>=HoldMs && now-seen>=700)
+                return Step.Extend;
+        }
+        // If reads were transient or the clone mode used another timing, retire the
+        // clone with a bounded restore attempt. Do not interfere with a new screen.
+        if(now-started<6500) return Step.Wait;
+        if(active.Extended) return Step.Done;
+        if(active.Error==0 && active.Other==0 && active.Internal==1 && active.Dell==0 &&
+           db.Error==0 && db.Topology==1) return Step.Stop;
+        return Step.Extend;
+    }
+    internal void Restoring(long now) {
+        ++Extends; started=now; good=bad=0; okSince=failSince=-1;
+    }
+    internal Step Verify(long now,Layout live,Layout db) {
+        if(live.Error==0 && live.Other>0) return Step.Stop;
+        if(live.Extended) {
+            bad=0;
+            if(good++==0) okSince=now;
+            if((live.High && db.Error==0 && db.Topology==4 && now-okSince>=1250 && good>=3) ||
+                now-started>=4900) return Step.Done;
+            return Step.Wait;
+        }
+        good=0;
+        bool lost=Layout.Match(live,db);
+        bool cloned=live.Mirror && db.Error==0 && db.Topology==2;
+        if(!lost && !cloned) bad=0;
+        else if(bad++==0) failSince=now;
+        if(now-started>=2300 && bad>=3 && now-failSince>=750) {
+            if(lost && Rounds==1 && HoldMs<3000) return Step.RecoverSlow;
+            if(cloned && Extends<2) return Step.Extend;
+            if(cloned && Extends>=2 && now-started>=4800) return Step.Internal;
+        }
+        return now-started>=5400 ? Step.Stop : Step.Wait;
     }
 }
 
@@ -85,11 +151,14 @@ internal static class ScreenApi {
         return string.Equals(name,"DELL S2725QS",StringComparison.OrdinalIgnoreCase)
             || path.IndexOf("DISPLAY#DELA276#",StringComparison.OrdinalIgnoreCase)>=0;
     }
-    internal static Layout Read(bool saved) {
-        uint flags=saved?4u:1u;
+    internal static Layout Read(bool saved) { return Query(saved?4u:1u); }
+    internal static Layout Active() { return Query(2u); }
+    static Layout Query(uint flags) {
+        bool saved=flags==4;
         for(int i=0;i<4;i++) {
             uint count, modes;
             int e=GetDisplayConfigBufferSizes(flags,out count,out modes);
+            if(e==122)continue;
             if(e!=0 || count==0 || count>2048 || modes>8192) return new Layout {Error=e==0?-1:e};
             int pb=(int)count*72, mb=(int)modes*64;
             IntPtr mem=Marshal.AllocHGlobal(pb+mb+424);
@@ -175,7 +244,7 @@ internal sealed class WakeEvents : NativeWindow, IDisposable {
 internal static class Local {
     public static readonly string Folder=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"DellWake");
     public static readonly string LogPath=Path.Combine(Folder,"events.log");
-    public static readonly string Marker=Path.Combine(Folder,"configured.txt");
+    public static readonly string Marker=Path.Combine(Folder,"configured-adaptive-11.txt");
     public static readonly string StartupLink=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup),"DellWake-S2725QS.lnk");
     public static void Log(string text) {
         try {
@@ -208,12 +277,12 @@ internal sealed class WakeApp : ApplicationContext {
     readonly NotifyIcon tray=new NotifyIcon();
     readonly ContextMenuStrip menu=new ContextMenuStrip();
     readonly WakeEvents events;
-    readonly ToolStripMenuItem autoStart, pause, manual, leave, remove;
+    readonly ToolStripMenuItem autoStart, pause, gentle, manual, leave, remove;
     readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer();
     readonly Stopwatch clock=Stopwatch.StartNew();
     long due, expiry, cooldown;
     bool off, armed, attempted;
-    int checks, restores, reads;
+    int checks, reads;
     bool previousHigh;
     readonly System.Windows.Forms.Timer settle=new System.Windows.Forms.Timer();
     enum Phase {Idle, AwaitUnlock, Check, Clone, Verify, Fallback}
@@ -232,14 +301,17 @@ internal sealed class WakeApp : ApplicationContext {
         };
         events.Changed+=delegate { settle.Stop(); settle.Start(); };
         previousHigh=ScreenApi.Read(false).High;
-        timer.Interval=500;
-        timer.Tick+=delegate { try { Tick(); } catch(Exception e) { Failure(e); } };
-        menu.Items.Add("DellWake   ·   S2725QS").Enabled=false;
+        timer.Interval=110;
+        timer.Tick+=delegate { if(ticking)return; ticking=true; try { Tick(); } catch(Exception e) { Failure(e); } finally {ticking=false;} };
+        menu.Items.Add("DellWake 1.1   ·   自适应恢复").Enabled=false;
         menu.Items.Add("查看当前状态",null,delegate { ShowStatus(); });
         manual=(ToolStripMenuItem)menu.Items.Add("检查并恢复外屏",null,delegate { Manual(); });
         pause=(ToolStripMenuItem)menu.Items.Add("暂停自动恢复",null,delegate {
             if(Busy) return;
             pause.Checked=!pause.Checked; armed=false; Finish(pause.Checked?"已暂停，重新启动后恢复监测":"已恢复监测",false);
+        });
+        gentle=(ToolStripMenuItem)menu.Items.Add("延长复制停留（本次运行）",null,delegate {
+            if(!Busy) { safeHold=!safeHold; gentle.Checked=safeHold; }
         });
         autoStart=(ToolStripMenuItem)menu.Items.Add("登录时启动",null,delegate { Toggle(!File.Exists(Local.StartupLink)); });
         menu.Items.Add("查看本地日志",null,delegate {
@@ -251,19 +323,19 @@ internal sealed class WakeApp : ApplicationContext {
         remove=(ToolStripMenuItem)menu.Items.Add("取消自启并退出",null,delegate { if(!Busy && Toggle(false)) ExitThread(); });
         menu.Opening+=delegate {
             autoStart.Checked=File.Exists(Local.StartupLink);
-            pause.Enabled=manual.Enabled=leave.Enabled=remove.Enabled=!Busy;
+            gentle.Enabled=pause.Enabled=manual.Enabled=leave.Enabled=remove.Enabled=!Busy;
         };
-        tray.Text="DellWake · 戴尔外屏恢复";
+        tray.Text="DellWake 1.1 · 自适应外屏恢复";
         tray.Icon=SystemIcons.Application;
         tray.ContextMenuStrip=menu;
         tray.DoubleClick+=delegate { ShowStatus(); };
         tray.Visible=true;
         if(!login && !File.Exists(Local.Marker)) {
             bool ok=Toggle(true);
-            if(ok) File.WriteAllText(Local.Marker,"DellWake 1.0");
+            if(ok) File.WriteAllText(Local.Marker,"DellWake 1.1");
         }
         autoStart.Checked=File.Exists(Local.StartupLink);
-        Local.Log("启动  登录自启="+autoStart.Checked+"  可交互="+Interactive+"  "+ScreenApi.Read(false));
+        Local.Log("1.1 自适应启动  登录自启="+autoStart.Checked+"  可交互="+Interactive+"  "+ScreenApi.Read(false));
         if(!login) Notify(autoStart.Checked?"正在监测，已启用登录自启。右键托盘图标可以暂停或退出。":"正在监测。右键托盘图标可启用登录自启。");
     }
     bool Toggle(bool yes) {
@@ -304,7 +376,7 @@ internal sealed class WakeApp : ApplicationContext {
                 off=false;
                 if(!armed || Busy || pause.Checked)return;
                 armed=false; checks=reads=0; attempted=false;
-                expiry=clock.ElapsedMilliseconds+180000;
+                wakeTime=clock.ElapsedMilliseconds;expiry=wakeTime+180000;
                 Local.Log("屏幕唤醒，等待本机解锁");
                 Plan(Phase.AwaitUnlock,0);
             }
@@ -315,28 +387,48 @@ internal sealed class WakeApp : ApplicationContext {
         if(!Layout.Match(ScreenApi.Read(false),ScreenApi.Read(true))) {
             Notify("未发现符合条件的外屏丢失，未切换显示。");return;
         }
-        attempted=false; Recover();
+        unlockTime=clock.ElapsedMilliseconds;attempted=false; Recover();
     }
 
+    readonly Adaptive policy=new Adaptive();
+    long wakeTime,unlockTime,cloneTime,verifyTime,switchedAt;
+    bool safeHold,observed,reported,ticking;
     void Recover() {
         if(attempted || Busy || off || !Interactive || !Layout.Match(ScreenApi.Read(false),ScreenApi.Read(true))) {
             Finish("状态已改变，跳过切换",false);return;
         }
-        attempted=true;
-        cooldown=clock.ElapsedMilliseconds+45000;
-        restores=0;
+        attempted=true; policy.Begin(safeHold);
+        BeginClone();
+    }
+    void BeginClone() {
+        cooldown=clock.ElapsedMilliseconds+25000;
         phase=Phase.Clone;
-        Local.Log("已确认高刷扩展未启用，开始复制");
+        observed=false;
+        Local.Log("已确认高刷扩展未启用，开始复制  第"+(policy.Rounds+1)+"轮");
         int ret=ScreenApi.Apply(2);
+        cloneTime=clock.ElapsedMilliseconds;
         Local.Log("复制返回 "+ret);
         if(ret!=0) { Finish("Windows 未能切到复制模式（"+ret+"）。可手动使用 Win + P。",true);return; }
-        Plan(Phase.Clone,6500);
+        policy.Cloning(cloneTime);
+        Plan(Phase.Clone,0);
     }
     void Extend() {
-        restores++;
+        Local.Log("请求扩展  复制已停留 "+(clock.ElapsedMilliseconds-cloneTime)+" ms");
+        phase=Phase.Verify;
         int ret=ScreenApi.Apply(4);
-        Local.Log("恢复扩展返回 "+ret);
-        Plan(Phase.Verify,4500);
+        verifyTime=clock.ElapsedMilliseconds;
+        reported=false;
+        policy.Restoring(verifyTime);
+        Local.Log("恢复扩展返回 "+ret+"  距解锁 "+(verifyTime-unlockTime)+" ms");
+        Plan(Phase.Verify,0);
+    }
+    void Done(Layout live) {
+        previousHigh=live.High;
+        if(policy.Rounds>1 && live.High) {
+            safeHold=true; gentle.Checked=true;
+            Local.Log("快速恢复未稳定，已为本次运行延长复制停留");
+        }
+        Finish(live.High?"双屏高刷扩展已恢复":"已扩展，请检查戴尔刷新率",!live.High);
     }
     void Tick() {
         long now=clock.ElapsedMilliseconds;
@@ -346,40 +438,58 @@ internal sealed class WakeApp : ApplicationContext {
             if(!Interactive) {phase=Phase.AwaitUnlock; checks=0;return;}
         }
         if(phase==Phase.AwaitUnlock) {
-            Local.Log("本机会话已解锁，等候系统自行恢复");
-            Plan(Phase.Check,6500);return;
+            unlockTime=now;
+            int wait=Adaptive.FirstCheckDelay(now-wakeTime);
+            Local.Log("本机会话已解锁  本次额外等待 "+wait+" ms");
+            phase=Phase.Check;
+            if(wait>0) {Plan(Phase.Check,wait);return;}
         }
         if(phase==Phase.Check) {
             Layout live=ScreenApi.Read(false),saved=ScreenApi.Read(true);
             reads++;
-            if((live.Error!=0 || saved.Error!=0 || (!live.Available && live.Other==0)) && reads<5) {
-                checks=0; Plan(Phase.Check,1500);return;
+            if((live.Error!=0 || saved.Error!=0 || (!live.Available && live.Other==0)) && reads<8) {
+                checks=0; Plan(Phase.Check,360);return;
             }
             Local.Log("检查  "+live+"  保存模式="+saved.Topology+"  "+saved);
             if(!Layout.Match(live,saved)) {Finish(live.Normal?"双屏正常，无需切换":"条件不符，未切换",false);return;}
             checks++;
-            if(checks>=2) Recover(); else Plan(Phase.Check,1600);
+            if(checks>=2) Recover(); else Plan(Phase.Check,320);
             return;
         }
-        // Once we have requested clone we must complete the return to extend, even if
-        // the user locks again. Never start another clone in the same cycle.
-        if((phase==Phase.Clone || phase==Phase.Verify) && !Interactive) return;
+        if((phase==Phase.Clone || phase==Phase.Verify) && (!Interactive || off)) return;
         if(phase==Phase.Clone) {
-            Local.Log("复制后  "+ScreenApi.Read(false));
+            Layout active=ScreenApi.Active(),db=ScreenApi.Read(true);
+            if(!observed && active.Normal) {
+                observed=true;Local.Log("活动输出  "+active+"  同源="+active.Mirror+"  保存模式="+db.Topology);
+            }
+            Adaptive.Step a=policy.Clone(clock.ElapsedMilliseconds,active,db);
+            if(a==Adaptive.Step.Wait) { Plan(Phase.Clone,105);return; }
+            if(a==Adaptive.Step.Done) {Done(active);return;}
+            if(a==Adaptive.Step.Stop) {Finish("显示设备已变化，停止切换。请检查当前模式。",true);return;}
+            if(!Interactive || off) return;
             Extend();return;
         }
         if(phase==Phase.Verify) {
             Layout live=ScreenApi.Read(false), saved=ScreenApi.Read(true);
-            Local.Log("验证  "+live+"  保存模式="+saved.Topology);
-            if(live.Extended && saved.Topology==4) {
-                previousHigh=live.High;
-                Finish(live.High?"双屏扩展输出已恢复":"已扩展，请检查戴尔刷新率",!live.High);return;
+            if(live.Extended && !reported) {
+                switchedAt=clock.ElapsedMilliseconds;
+                reported=true;
+                Local.Log("检测到扩展输出  "+live+"  距解锁 "+(switchedAt-unlockTime)+" ms");
             }
-            if(restores<2 && live.Error==0 && live.Other==0 && live.Available && live.Internal==1) {Extend();return;}
-            if(saved.Topology==2 && live.Normal && ScreenApi.Unlocked()) {
-                // Avoid leaving a private desktop mirrored when Windows cannot restore Extend.
+            Adaptive.Step a=policy.Verify(clock.ElapsedMilliseconds,live,saved);
+            if(a==Adaptive.Step.Wait) {Plan(Phase.Verify,190);return;}
+            if(a==Adaptive.Step.Done) {Done(live);return;}
+            if(!Interactive || off) return;
+            Layout fresh=ScreenApi.Read(false),persist=ScreenApi.Read(true);
+            if(fresh.Extended){Done(fresh);return;}
+            if(a==Adaptive.Step.RecoverSlow && Layout.Match(fresh,persist) && policy.Rounds==1) {
+                Local.Log("高刷输出再次丢失，延长复制停留并补试一次");
+                BeginClone();return;
+            }
+            if(a==Adaptive.Step.Extend && fresh.Mirror && persist.Topology==2) { Extend();return; }
+            if(a==Adaptive.Step.Internal && fresh.Mirror && persist.Topology==2) {
                 int err=ScreenApi.Apply(1);Local.Log("扩展未恢复，回退到内屏返回 "+err);
-                Plan(Phase.Fallback,1500);return;
+                Plan(Phase.Fallback,1000);return;
             }
             Finish("未能确认恢复。请按 Win + P 选择扩展。",true);return;
         }
@@ -396,7 +506,7 @@ internal sealed class WakeApp : ApplicationContext {
 internal static class Program {
     [STAThread] static int Main(string[] args) {
         if(args.Length==1 && args[0]=="--diagnose") {
-            Console.WriteLine("Live: "+ScreenApi.Read(false));
+            Console.WriteLine("Live: "+ScreenApi.Read(false));Console.WriteLine("Active: "+ScreenApi.Active()+" extended="+ScreenApi.Active().Extended);
             Layout db=ScreenApi.Read(true);
             Console.WriteLine("DB="+db.Topology+" "+db+" Local unlocked="+ScreenApi.Unlocked());
             using(var w=new WakeEvents()){Console.WriteLine("Notifications ready");}
@@ -414,4 +524,6 @@ internal static class Program {
         }
     }
 }
+
+
 
